@@ -98,8 +98,8 @@ func tailcatListen(this js.Value, args []js.Value) any {
 
 		srv := &tailcat.Server{Key: pk.Private, Logf: logf, Region: reg}
 		srv.OnTCP = func(port uint16) (handler func(net.Conn)) {
-			// Like the CLI's default mode, accept a connection on
-			// any port and hand it to the page.
+			// Any port is accepted, as in the CLI's default mode.
+			// The tunnel peer is not exposed to the page.
 			return func(c net.Conn) {
 				onConnection.Invoke(makeJSConn(c, port, nil))
 			}
