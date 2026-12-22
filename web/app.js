@@ -211,15 +211,14 @@ async function receiveControl(conn) {
   try {
     const bytes = await readAll(conn);
     const { meta } = unpackEnvelope(bytes);
-    if (meta.type === "hello" && connectToAddress(meta.replyTo)) {
-      addMessage({ type: "system", text: "they're hear meow" });
-      setStatus("Peer connected", true);
-    } else if (meta.type === "rtc-offer") {
-      await answerLiveLink(meta);
-    } else if (meta.type === "rtc-answer" && peerConnection) {
+    if (meta.type === "hello") {
+      receiveHello(meta.replyTo);
+    } else if (meta.type === "rtc-offer" && LIVE_MODES.includes(meta.mode)) {
+      showIncomingCall(meta, meta.replyTo, meta.callId);
+    } else if (meta.type === "rtc-answer" && peerConnection && callId && meta.callId === callId) {
       await peerConnection.setRemoteDescription(meta.description);
       setMediaStatus("live link connected");
-    } else if (meta.type === "rtc-hangup") {
+    } else if (meta.type === "rtc-hangup" && callId && meta.callId === callId) {
       endLiveLink(false);
       addMessage({ type: "system", text: "live link ended" });
     }
@@ -228,6 +227,27 @@ async function receiveControl(conn) {
     setMediaStatus("live link error: " + err.message);
     window.tcTest.errors.push(String(err));
   }
+}
+
+// At most one peer switch offer is shown at a time.
+let switchOffer = null;
+
+// A hello may not silently replace an already active peer.
+function receiveHello(replyTo) {
+  const current = $("send-addr").value.trim();
+  if (!current || current === replyTo) {
+    if (connectToAddress(replyTo)) {
+      addMessage({ type: "system", text: "they're hear meow" });
+      setStatus("Peer connected", true);
+    }
+    return;
+  }
+  switchOffer?.remove();
+  switchOffer = addMessage({
+    type: "system",
+    text: "another peer wants to connect",
+    action: { label: "Switch", onclick: () => connectToAddress(replyTo) },
+  });
 }
 
 async function receiveChatItem(conn) {
@@ -420,10 +440,18 @@ document.addEventListener("drop", (event) => {
 // media flows over WebRTC's encrypted DTLS-SRTP transport. The public STUN
 // server only assists path discovery; no TURN relay is configured yet.
 const RTC_CONFIG = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const LIVE_MODES = ["voice", "video", "screen"];
 let peerConnection = null;
 let localMediaStream = null;
 let liveMode = "";
 let makingOffer = false;
+let pendingCall = null;
+let callPeer = ""; // address the active call is signalled with
+// Random per-call secret. It travels only inside the encrypted offer, and an
+// answer or hangup is accepted only when it echoes the secret. Anyone who can
+// reach the listener but did not receive the offer cannot answer a call (which
+// would receive the local media) or end one.
+let callId = "";
 
 function setMediaStatus(message) { $("media-status").textContent = message; }
 function openMediaDock(title) {
@@ -443,9 +471,7 @@ function waitForICE(pc) {
     setTimeout(resolve, 5000);
   });
 }
-async function sendControl(meta) {
-  const addr = currentAddress();
-  if (!addr) throw new Error("peer address required");
+async function sendControl(addr, meta) {
   await sendEnvelope(addr, meta, new Uint8Array(), CONTROL_PORT);
 }
 function createPeerConnection() {
@@ -471,9 +497,12 @@ async function getLiveStream(mode) {
   return navigator.mediaDevices.getUserMedia({ audio: true, video: mode === "video" });
 }
 async function startLiveLink(mode) {
-  if (!currentAddress()) return;
+  const addr = currentAddress();
+  if (!addr) return;
   if (!window.RTCPeerConnection) { setStatus("WebRTC is unavailable in this browser"); return; }
   endLiveLink(false);
+  callPeer = addr;
+  callId = crypto.randomUUID();
   liveMode = mode;
   openMediaDock(mode === "screen" ? "Screen share" : mode === "video" ? "Video meet" : "Voice meet");
   setMediaStatus("requesting media…");
@@ -486,7 +515,7 @@ async function startLiveLink(mode) {
     makingOffer = true;
     await pc.setLocalDescription(await pc.createOffer());
     await waitForICE(pc);
-    await sendControl({ type: "rtc-offer", mode, description: pc.localDescription });
+    await sendControl(addr, { type: "rtc-offer", mode, replyTo: localAddress, callId, description: pc.localDescription });
     makingOffer = false;
     setMediaStatus("calling peer…");
     addMessage({ type: "system", text: `${mode === "screen" ? "screen share" : mode + " meet"} started` });
@@ -496,9 +525,47 @@ async function startLiveLink(mode) {
     endLiveLink(false, true);
   }
 }
-async function answerLiveLink(meta) {
-  if (makingOffer) return; // Simple single-peer glare policy: current caller wins.
+// Incoming calls wait for explicit user consent before touching any media device.
+// Signalling goes only to the peer in send-addr, so a caller-supplied replyTo
+// cannot redirect the answer or hangup. An offer from any other address is ignored.
+function showIncomingCall(meta, from, id) {
+  if (makingOffer || pendingCall) return; // Glare policy: current caller wins.
+  const peer = $("send-addr").value.trim();
+  if (!id || !from || from !== peer) {
+    addMessage({ type: "system", text: "call from unknown peer ignored" });
+    return;
+  }
+  pendingCall = { meta, peer, id };
+  callId = id;
+  openMediaDock(`Incoming ${meta.mode} call`);
+  $("media-accept").classList.remove("hidden");
+  $("media-decline").classList.remove("hidden");
+  setMediaStatus("accept to start capturing…");
+}
+function clearIncomingCall() {
+  pendingCall = null;
+  $("media-accept").classList.add("hidden");
+  $("media-decline").classList.add("hidden");
+}
+async function acceptIncomingCall() {
+  if (!pendingCall) return;
+  const { meta, peer, id } = pendingCall;
+  clearIncomingCall();
+  await answerLiveLink(meta, peer, id);
+}
+async function declineIncomingCall() {
+  if (!pendingCall) return;
+  const { peer, id } = pendingCall;
   endLiveLink(false);
+  addMessage({ type: "system", text: "call declined" });
+  try { await sendControl(peer, { type: "rtc-hangup", callId: id }); } catch (_) {}
+}
+// peer is the caller's address, which the answer is returned to.
+// id is the offer's call secret, echoed in the answer.
+async function answerLiveLink(meta, peer, id) {
+  endLiveLink(false);
+  callPeer = peer;
+  callId = id;
   liveMode = meta.mode;
   openMediaDock(meta.mode === "screen" ? "Incoming screen" : `Incoming ${meta.mode} meet`);
   setMediaStatus("joining live link…");
@@ -513,7 +580,7 @@ async function answerLiveLink(meta) {
     await pc.setRemoteDescription(meta.description);
     await pc.setLocalDescription(await pc.createAnswer());
     await waitForICE(pc);
-    await sendControl({ type: "rtc-answer", description: pc.localDescription });
+    await sendControl(peer, { type: "rtc-answer", callId, description: pc.localDescription });
     addMessage({ type: "system", text: `${meta.mode === "screen" ? "screen share" : meta.mode + " meet"} connected` });
   } catch (err) {
     setMediaStatus("could not join: " + err.message);
@@ -522,6 +589,10 @@ async function answerLiveLink(meta) {
 }
 async function endLiveLink(notifyPeer = true, keepDock = false) {
   const hadLink = Boolean(peerConnection || localMediaStream);
+  const peer = callPeer;
+  const id = callId;
+  callPeer = "";
+  callId = "";
   const pc = peerConnection;
   peerConnection = null;
   if (pc) pc.close();
@@ -530,19 +601,22 @@ async function endLiveLink(notifyPeer = true, keepDock = false) {
   $("local-media").srcObject = null;
   $("remote-media").srcObject = null;
   if (!keepDock) {
+    clearIncomingCall();
     $("media-dock").classList.remove("expanded");
     document.querySelector(".app").classList.remove("media-open");
   }
   setMediaStatus("link ended");
-  if (notifyPeer && hadLink && currentAddress()) {
-    try { await sendControl({ type: "rtc-hangup" }); } catch (_) {}
+  if (notifyPeer && hadLink && peer) {
+    try { await sendControl(peer, { type: "rtc-hangup", callId: id }); } catch (_) {}
   }
 }
 
 $("voice-call-btn").onclick = () => startLiveLink("voice");
 $("video-call-btn").onclick = () => startLiveLink("video");
 $("screen-share-btn").onclick = () => startLiveLink("screen");
-$("media-hangup").onclick = () => endLiveLink(true);
+$("media-hangup").onclick = () => pendingCall ? declineIncomingCall() : endLiveLink(true);
+$("media-accept").onclick = acceptIncomingCall;
+$("media-decline").onclick = declineIncomingCall;
 $("media-expand").onclick = () => {
   const expanded = $("media-dock").classList.toggle("expanded");
   $("media-expand").textContent = expanded ? "[_]" : "[ ]";
@@ -637,6 +711,7 @@ window.addEventListener("blur", () => {
 });
 
 // ---- Message rendering ---------------------------------------------------
+// Appends a chat item to the history and returns its element.
 function addMessage(item) {
   $("welcome")?.remove();
   const article = document.createElement("article");
@@ -648,6 +723,13 @@ function addMessage(item) {
   bubble.className = "bubble";
   if (item.type === "system") {
     bubble.textContent = item.text;
+    if (item.action) {
+      const btn = document.createElement("button");
+      btn.className = "btn small";
+      btn.textContent = item.action.label;
+      btn.onclick = () => { article.remove(); item.action.onclick(); };
+      bubble.append(" ", btn);
+    }
   } else if (item.type === "text") {
     bubble.textContent = item.text;
   } else if (item.type === "voice") {
@@ -694,6 +776,7 @@ function addMessage(item) {
     // their autoplay policy rejects the request.
     audio.play().catch(() => setStatus("Voice received — tap play", true));
   }
+  return article;
 }
 
 // Load fragment invites only after the WASM transport is ready. Changing the
